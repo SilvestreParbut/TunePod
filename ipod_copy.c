@@ -42,7 +42,14 @@ static int json_get_int(JsonObject *obj, const char *key) {
 }
 
 static int copy_one_track(Itdb_iTunesDB *db, const char *mount, JsonObject *obj, int dry_run) {
-    char *local_path = json_get_string(obj, "local_path");
+    char *local_path_b64 = json_get_string(obj, "local_path_b64");
+    char *local_path = NULL;
+    if (local_path_b64 && *local_path_b64) {
+        gsize out_len;
+        local_path = (char *)g_base64_decode(local_path_b64, &out_len);
+    } else {
+        local_path = json_get_string(obj, "local_path");
+    }
     char *title = json_get_string(obj, "title");
     char *artist = json_get_string(obj, "artist");
     char *album = json_get_string(obj, "album");
@@ -63,7 +70,7 @@ static int copy_one_track(Itdb_iTunesDB *db, const char *mount, JsonObject *obj,
     int rc = 0;
     
     /* NUEVO: Enviar la información al instante a Python */
-    printf("  → «%s» — «%s» [%s]\n", artist, title, filetype);
+    printf(" -> \"%s\" - \"%s\" [%s]\n", artist, title, filetype);
     fflush(stdout); 
     
     printf("    local: %s\n", local_path);
@@ -133,7 +140,7 @@ static int copy_one_track(Itdb_iTunesDB *db, const char *mount, JsonObject *obj,
     }
     
     /* NUEVO: Enviar confirmación al instante a Python */
-    printf("    ✓ copiado a %s\n", track->ipod_path);
+    printf(" OK: copiado a %s\n", track->ipod_path);
     fflush(stdout);
 
     /* LÓGICA DE PLAYLISTS */
@@ -149,7 +156,7 @@ static int copy_one_track(Itdb_iTunesDB *db, const char *mount, JsonObject *obj,
         if (podcasts_pl) {
             if (g_list_find(podcasts_pl->members, track) == NULL) {
                 itdb_playlist_add_track(podcasts_pl, track, -1);
-                printf("    ✓ añadido a la lista de Podcasts\n");
+                printf(" OK: anadido a la lista de Podcasts\n");
                 fflush(stdout);
             }
         }
@@ -158,7 +165,7 @@ static int copy_one_track(Itdb_iTunesDB *db, const char *mount, JsonObject *obj,
         if (mpl) {
             if (g_list_find(mpl->members, track) == NULL) {
                 itdb_playlist_add_track(mpl, track, -1);
-                printf("    ✓ añadido a la maestra\n");
+                printf(" OK: anadido a la maestra\n");
                 fflush(stdout);
             }
         }
@@ -173,17 +180,17 @@ static int copy_one_track(Itdb_iTunesDB *db, const char *mount, JsonObject *obj,
                 itdb_playlist_add_track(pl, track, -1);
             }
             if (created) {
-                printf("    ✓ playlist «%s» creada y añadida\n", playlist_name);
+                printf(" OK: playlist \"%s\" creada y anadida\n", playlist_name);
                 fflush(stdout);
             } else {
-                printf("    ✓ añadido a playlist existente «%s»\n", playlist_name);
+                printf(" OK: anadido a playlist existente \"%s\"\n", playlist_name);
                 fflush(stdout);
             }
         }
     }
 
 cleanup:
-    g_free(local_path); g_free(title); g_free(artist); g_free(album);
+    g_free(local_path); g_free(local_path_b64); g_free(title); g_free(artist); g_free(album);
     g_free(albumartist); g_free(filetype); g_free(playlist_name); g_free(podcastrss);
     return rc;
 }
@@ -251,7 +258,7 @@ int main(int argc, char *argv[]) {
             if (err) g_error_free(err);
             itdb_free(db); g_object_unref(parser); return 3;
         }
-        printf("✓ iTunesDB guardado\n");
+        printf("OK: iTunesDB guardado\n");
         fflush(stdout);
     }
     itdb_free(db); g_object_unref(parser);

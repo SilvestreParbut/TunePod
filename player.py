@@ -7919,6 +7919,31 @@ class PlaylistWindow(Gtk.Window):
         self.on_sync_entire_library(None)
         return False
 
+    def _on_sync_start(self, initial_msg=_("Iniciando sincronización…")):
+        """Muestra la barra de progreso central al iniciar cualquier sync."""
+        self.import_box.show()
+        self.import_bar.set_fraction(0)
+        self.import_bar.set_text(initial_msg)
+        self.status_label.set_text(initial_msg)
+
+    def _on_sync_progress(self, msg):
+        """Actualiza barra central + status. Se llama desde GLib.idle_add."""
+        self.status_label.set_text(msg)
+        self.import_bar.set_text(msg)
+        # Si msg trae el formato "[N/total] P% texto", mueve la barra
+        import re
+        m = re.search(r"\[(\d+)/(\d+)\]\s+(\d+)%", msg)
+        if m:
+            pct = int(m.group(3)) / 100.0
+            self.import_bar.set_fraction(pct)
+        return False
+
+    def _on_sync_done(self, final_msg=None):
+        """Oculta la barra central al terminar (con éxito o con error)."""
+        if final_msg:
+            self.status_label.set_text(final_msg)
+        self.import_box.hide()
+        return False
 
     def on_sync_entire_library(self, btn):
         if not self.ipod_data:
@@ -8157,7 +8182,7 @@ class PlaylistWindow(Gtk.Window):
             resp = self._ask_backup()
             if resp == Gtk.ResponseType.CANCEL: return
             
-            self.status_label.set_text(_('Iniciando sincronización…'))
+            self._on_sync_start()
             
             def worker():
                 if resp == Gtk.ResponseType.YES:
@@ -8169,25 +8194,24 @@ class PlaylistWindow(Gtk.Window):
                         src_db = os.path.join(self.ipod_mount, "iPod_Control", "iTunes", "iTunesDB")
                         shutil.copy2(src_db, os.path.join(backup_dir, f"iTunesDB-antes-global-{stamp}"))
                     except Exception as e:
-                        GLib.idle_add(self.status_label.set_text, _f("Error backup: {}", e))
+                        GLib.idle_add(self._on_sync_done, _f("Error backup: {}", e))
                         return
 
                 # 1. Borrar
                 if to_delete_tracks:
                     delete_ids = [int(t["id"]) for t in to_delete_tracks]
-                    GLib.idle_add(self.status_label.set_text, _f("Eliminando {} pistas del iPod…", len(delete_ids)))
+                    GLib.idle_add(self._on_sync_progress, _f("Eliminando {} pistas del iPod…", len(delete_ids)))
                     out, err = ipod_write.delete_tracks(self.ipod_mount, delete_ids)
                     try: os.sync()
                     except: pass
                     
                     if err:
-                        GLib.idle_add(self.status_label.set_text, _f("Error al borrar: {}", err[:200]))
+                        GLib.idle_add(self._on_sync_done, _f("Error al borrar: {}", err[:200]))
                         return
                     
                 # 2. Copiar música nueva
                 if new_unmatched_pc:
-                    GLib.idle_add(self.status_label.set_text, _f("Sincronizando {} pistas…", len(new_unmatched_pc)))
-                    # Mapa para obtener el start_time_ms
+                    GLib.idle_add(self._on_sync_progress, _f("Copiando {} pistas al iPod…", len(new_unmatched_pc)))
                     store_by_uri = {row[COL_URI]: row for row in self.store}
                     tracks_to_copy = []
                     for lt in new_unmatched_pc:
@@ -8201,18 +8225,18 @@ class PlaylistWindow(Gtk.Window):
                     if tracks_to_copy:
                         ok, cout, cerr = ipod_copy.copy_tracks(
                             self.ipod_mount, tracks_to_copy, dry_run=False,
-                            progress_callback=lambda line: GLib.idle_add(self.status_label.set_text, _f("Sincronizando: {}", line))
+                            progress_callback=lambda line: GLib.idle_add(self._on_sync_progress, _f("Música: {}", line))
                         )
                         try: os.sync()
                         except: pass
                         
                         if cerr:
-                            GLib.idle_add(self.status_label.set_text, _f("Error al copiar: {}", cerr[:200]))
+                            GLib.idle_add(self._on_sync_done, _f("Error al copiar: {}", cerr[:200]))
                             return
 
                 # 3. Copiar podcasts nuevos
                 if pods_to_copy:
-                    GLib.idle_add(self.status_label.set_text, _f("Sincronizando {} episodios…", len(pods_to_copy)))
+                    GLib.idle_add(self._on_sync_progress, _f("Copiando {} podcasts al iPod…", len(pods_to_copy)))
                     tracks_to_copy = []
                     for p in pods_to_copy:
                         meta = ipod_copy.build_track_dict(
@@ -8233,22 +8257,23 @@ class PlaylistWindow(Gtk.Window):
                     if tracks_to_copy:
                         ipod_copy.copy_tracks(
                             self.ipod_mount, tracks_to_copy, dry_run=False,
-                            progress_callback=lambda line: GLib.idle_add(self.status_label.set_text, _f("Sincronizando podcast: {}", line))
+                            progress_callback=lambda line: GLib.idle_add(self._on_sync_progress, _f("Podcast: {}", line))
                         )
                         try: os.sync()
                         except: pass
                         
                 # 4. Actualizar el orden de los podcasts
                 if pods_to_update:
-                    GLib.idle_add(self.status_label.set_text, _f("Actualizando orden de {} podcasts…", len(pods_to_update)))
+                    GLib.idle_add(self._on_sync_progress, _f("Actualizando orden de {} podcasts…", len(pods_to_update)))
                     ipod_write.update_track_nr(self.ipod_mount, pods_to_update)
                     try: os.sync()
                     except: pass
                         
-                GLib.idle_add(self.status_label.set_text, _("Sincronización completada. Releyendo iPod…"))
+                GLib.idle_add(self._on_sync_progress, _("Sincronización completada. Releyendo iPod…"))
                 data, rerr = ipod.read_ipod(self.ipod_mount)
                 if not rerr:
                     GLib.idle_add(self._on_ipod_read, self.ipod_mount, data, None)
+                GLib.idle_add(self._on_sync_done)
                     
             threading.Thread(target=worker, daemon=True).start()
 
