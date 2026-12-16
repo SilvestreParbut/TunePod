@@ -2746,7 +2746,7 @@ class PlaylistWindow(Gtk.Window):
                 except Exception:
                     continue
 
-            row = store_by_uri.get(lt["uri"])
+            row = store_by_uri.get(lt.get("original_uri", lt["uri"]))
             start_ms = int(row[COL_START_TIME]) if row else 0
 
             meta = ipod_copy.build_track_dict(
@@ -7635,12 +7635,8 @@ class PlaylistWindow(Gtk.Window):
 
     def _check_and_convert_tracks(self, tracks, callback):
         """Verifica formatos incompatibles y ofrece convertirlos a ALAC."""
-        import subprocess
-        import threading
-        import hashlib
-
         compatible_exts = (".mp3", ".m4a", ".aac", ".wav", ".aiff")
-        
+
         def get_ext(track):
             uri = track.get("uri", "")
             try:
@@ -7665,7 +7661,7 @@ class PlaylistWindow(Gtk.Window):
             _f("Se encontraron {} archivos (FLAC, OGG, etc.) que el iPod no puede reproducir.\n"
                "¿Deseas convertirlos automáticamente a ALAC (M4A sin pérdida) para poder enviarlos?", len(incompatible))
         )
-        
+
         if dialog.run() != Gtk.ResponseType.YES:
             dialog.destroy()
             valid_tracks = [t for t in tracks if t not in incompatible]
@@ -7675,142 +7671,38 @@ class PlaylistWindow(Gtk.Window):
 
         self.status_label.set_text(_f("Convirtiendo {} archivos a ALAC…", len(incompatible)))
 
-        cache_dir = os.path.expanduser("~/.cache/tunepod/converted")
-        os.makedirs(cache_dir, exist_ok=True)
-
         def worker():
-            import shutil
-            import re
-            import unicodedata
-            
-            def sanitize(name):
-                """Mantiene los símbolos originales, excepto los que crean carpetas."""
-                if not name: return _("Desconocido")
-                # Reemplazamos las barras por caracteres unicode visualmente idénticos
-                # para que se vean igual, pero no creen carpetas anidadas.
-                name = name.replace("/", "∕").replace("\\", "∖")
-                # Quitamos espacios extra
-                return re.sub(r'\s+', ' ', name).strip()
+            converted = []
+            errors = 0
+            for t in tracks:
+                if t in incompatible:
+                    try:
+                        fname = GLib.filename_from_uri(t["uri"])[0]
+                        new_path = self._convert_to_alac(fname)
+                        if new_path:
+                            new_uri = GLib.filename_to_uri(new_path, None)
+                            new_track = dict(t)
+                            new_track["original_uri"] = t["uri"]
+                            new_track["uri"] = new_uri
+                            converted.append(new_track)
+                        else:
+                            errors += 1
+                    except Exception as e:
+                        print(f"[convert] Error con {t.get('uri')}: {e}")
+                        errors += 1
+                else:
+                    converted.append(t)
 
-            def _norm(s):
-                """Normaliza un texto ignorando acentos, espacios y símbolos (para comparar)."""
-                if not s: return ""
-                s = unicodedata.normalize('NFKD', s).encode('ascii', 'ignore').decode('ascii')
-                return re.sub(r'[^a-z0-9]', '', s.lower())
+            success_count = len(incompatible) - errors
+            if errors:
+                GLib.idle_add(self.status_label.set_text,
+                              _f("Conversión: {} ok, {} con error", success_count, errors))
+            else:
+                GLib.idle_add(self.status_label.set_text,
+                              _f("{} archivos convertidos a ALAC", success_count))
+            GLib.idle_add(callback, converted)
 
-            copiados = 0
-            omitidos = 0
-            errores = 0
-            copied_paths = []
-            
-            tracks_by_id = {t.get("id"): t for t in self.ipod_data.get("tracks", [])}
-
-            for tid in track_ids:
-                track = tracks_by_id.get(tid)
-                if not track or not track.get("ipod_path"):
-                    errores += 1
-                    continue
-
-                ipod_path = track.get("ipod_path")
-                full_ipod_path = ipod.ipod_track_full_path(self.ipod_mount, ipod_path)
-                
-                if not full_ipod_path or not os.path.exists(full_ipod_path):
-                    errores += 1
-                    continue
-
-                raw_artist = track.get("artist", "").strip()
-                raw_album = track.get("album", "").strip()
-                raw_title = track.get("title", "").strip()
-                
-                # Usamos el nombre tal cual, solo cambiando las barras
-                artist = sanitize(raw_artist if raw_artist else _("Artista Desconocido"))
-                album = sanitize(raw_album if raw_album else _("Álbum Desconocido"))
-                title = sanitize(raw_title if raw_title else _("Pista"))
-                
-                ext = os.path.splitext(full_ipod_path)[1] or ".mp3"
-
-                norm_artist = _norm(artist)
-                norm_album = _norm(album)
-                norm_title = _norm(title)
-
-                # 1. Comprobar si la carpeta del Artista ya existe
-                real_artist = artist
-                if os.path.isdir(dest_dir):
-                    for d in os.listdir(dest_dir):
-                        if os.path.isdir(os.path.join(dest_dir, d)) and _norm(d) == norm_artist:
-                            real_artist = d
-                            break
-                
-                artist_dir = os.path.join(dest_dir, real_artist)
-                os.makedirs(artist_dir, exist_ok=True)
-
-                # 2. Comprobar si la carpeta del Álbum ya existe
-                real_album = album
-                if os.path.isdir(artist_dir):
-                    for d in os.listdir(artist_dir):
-                        if os.path.isdir(os.path.join(artist_dir, d)) and _norm(d) == norm_album:
-                            real_album = d
-                            break
-
-                target_folder = os.path.join(artist_dir, real_album)
-                os.makedirs(target_folder, exist_ok=True)
-                
-                target_file = os.path.join(target_folder, f"{title}{ext}")
-
-                # --- LÓGICA ANTI-DUPLICADOS ---
-                ya_existe = False
-                
-                # 3. Comprobación rápida por nombre exacto
-                if os.path.exists(target_file):
-                    if os.path.getsize(full_ipod_path) == os.path.getsize(target_file):
-                        ya_existe = True
-                
-                # 4. Comprobación profunda (ignorando símbolos y números de pista)
-                if not ya_existe and os.path.isdir(target_folder):
-                    for existing_file in os.listdir(target_folder):
-                        if not existing_file.lower().endswith(ext.lower()):
-                            continue
-                        existing_path = os.path.join(target_folder, existing_file)
-                        if os.path.getsize(full_ipod_path) == os.path.getsize(existing_path):
-                            norm_existing = _norm(existing_file)
-                            if norm_title in norm_existing:
-                                ya_existe = True
-                                break
-                                
-                if ya_existe:
-                    omitidos += 1
-                    continue
-                # --------------------------------
-
-                # Si el archivo existe pero pesa distinto, le añadimos un número
-                counter = 1
-                base_target = target_file
-                while os.path.exists(target_file):
-                    target_file = f"{os.path.splitext(base_target)[0]} ({counter}){ext}"
-                    counter += 1
-
-                try:
-                    shutil.copy2(full_ipod_path, target_file)
-                    copiados += 1
-                    copied_paths.append(target_file)
-                    GLib.idle_add(self.status_label.set_text, 
-                                  _f("Copiando: {}/{} - {}…", copiados, len(track_ids), title[:30]))
-                except Exception as e:
-                    print(f"[copy] Error Copiando {title}: {e}")
-                    errores += 1
-
-            # Terminado (Traducido)
-            msg = _f("¡Copia terminada! {} exitosas", copiados)
-            if omitidos > 0:
-                msg += _f(", {} omitidas (ya estaban en el PC)", omitidos)
-            if errores > 0:
-                msg += _f(", {} errores", errores)
-            msg += "."
-                
-            GLib.idle_add(self.status_label.set_text, msg)
-            
-            if copiados > 0:
-                GLib.idle_add(self._ask_add_to_library, copied_paths)
+        threading.Thread(target=worker, daemon=True).start()
 
         threading.Thread(target=worker, daemon=True).start()
     def _convert_to_alac(self, filepath):
@@ -8271,7 +8163,7 @@ class PlaylistWindow(Gtk.Window):
                     store_by_uri = {row[COL_URI]: row for row in self.store}
                     tracks_to_copy = []
                     for lt in new_unmatched_pc:
-                        row = store_by_uri.get(lt["uri"])
+                        row = store_by_uri.get(lt.get("original_uri", lt["uri"]))
                         start_ms = int(row[COL_START_TIME]) if row else 0
                         meta = ipod_copy.build_track_dict(
                             lt["uri"], extra={"start_time_ms": start_ms})
@@ -8976,7 +8868,7 @@ class PlaylistWindow(Gtk.Window):
 
         tracks_to_copy = []
         for lt in all_to_copy:
-            row = store_by_uri.get(lt["uri"])
+            row = store_by_uri.get(lt.get("original_uri", lt["uri"]))
             start_ms = int(row[COL_START_TIME]) if row else 0
             meta = ipod_copy.build_track_dict(
                 lt["uri"], extra={"start_time_ms": start_ms})
@@ -9265,7 +9157,7 @@ class PlaylistWindow(Gtk.Window):
 
         tracks_to_copy = []
         for lt in all_to_copy:
-            row = store_by_uri.get(lt["uri"])
+            row = store_by_uri.get(lt.get("original_uri", lt["uri"]))
             start_ms = int(row[COL_START_TIME]) if row else 0
             meta = ipod_copy.build_track_dict(
                 lt["uri"], extra={"start_time_ms": start_ms})
