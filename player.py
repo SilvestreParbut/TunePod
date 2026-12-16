@@ -1451,14 +1451,21 @@ class PlaylistWindow(Gtk.Window):
             return
 
         self.playback_context = list(uris)
-        self.play_queue = list(uris[start_idx+1:])
+        current_uri = uris[start_idx]
 
-        # Reiniciar el estado aleatorio para esta nueva selección
         self.shuffle_history = []
         self.shuffle_pool = []
 
+        if self.shuffle_enabled:
+            others = [u for u in uris if u != current_uri]
+            random.shuffle(others)
+            self.play_queue = list(others)
+            self.shuffle_history = [current_uri]
+        else:
+            self.play_queue = list(uris[start_idx+1:])
+
         self._refresh_queue_view()
-        self.play_uri(uris[start_idx])
+        self.play_uri(current_uri)
 
     def on_play_next(self, menu_item):
         uris = self._get_selected_uris()
@@ -1593,9 +1600,23 @@ class PlaylistWindow(Gtk.Window):
         self.shuffle_enabled = not self.shuffle_enabled
         self.shuffle_history = []
         self.shuffle_pool = []
+        if self.shuffle_enabled:
+            if self.current_uri:
+                self.shuffle_history = [self.current_uri]
+            if self.play_queue:
+                random.shuffle(self.play_queue)
+        else:
+            # Reordenar la cola según el orden natural del contexto
+            uris = self.playback_context if self.playback_context else self._visible_uris()
+            if uris and self.current_uri in uris:
+                idx = uris.index(self.current_uri)
+                self.play_queue = list(uris[idx + 1:])
+            elif uris:
+                self.play_queue = list(uris)
         self.prefs["shuffle"] = self.shuffle_enabled
         preferences.save(self.prefs)
         self._update_shuffle_btn()
+        self._refresh_queue_view()
         self.status_label.set_text(
             _("Shuffle activado") if self.shuffle_enabled else _("Shuffle desactivado"))
 
@@ -5316,13 +5337,14 @@ class PlaylistWindow(Gtk.Window):
         if self.current_uri and (not self.shuffle_history or
                                  self.shuffle_history[-1] != self.current_uri):
             self.shuffle_history.append(self.current_uri)
-        if not self.shuffle_pool:
-            self.shuffle_pool = [u for u in uris if u != self.current_uri]
-            random.shuffle(self.shuffle_pool)
-        if not self.shuffle_pool:
+        if not self.play_queue:
+            self.play_queue = [u for u in uris if u != self.current_uri]
+            random.shuffle(self.play_queue)
+        if not self.play_queue:
             return False
-        next_uri = self.shuffle_pool.pop(0)
+        next_uri = self.play_queue.pop(0)
         self.shuffle_history.append(next_uri)
+        self._refresh_queue_view()
         idx = self.find_index_by_uri(next_uri)
         if idx >= 0:
             self._play_index_raw(idx)
@@ -5335,7 +5357,8 @@ class PlaylistWindow(Gtk.Window):
         self.shuffle_history.pop()
         prev_uri = self.shuffle_history.pop()
         if self.current_uri:
-            self.shuffle_pool.insert(0, self.current_uri)
+            self.play_queue.insert(0, self.current_uri)
+        self._refresh_queue_view()
         idx = self.find_index_by_uri(prev_uri)
         if idx >= 0:
             self._play_index_raw(idx)
@@ -5344,9 +5367,19 @@ class PlaylistWindow(Gtk.Window):
         return False
 
     def on_row_activated(self, tree, path, column):
+        idx = path.get_indices()[0]
         it = self.view_store.get_iter(path)
-        self.playback_context = self._visible_uris()
-        self.play_uris(self._visible_uris(), path.get_indices()[0])
+        uri = self.view_store.get_value(it, VCOL_URI)
+
+        if self.search_query and self.current_playlist_id is None:
+            full_uris = [row[COL_URI] for row in self.store]
+            if uri in full_uris:
+                self.play_uris(full_uris, full_uris.index(uri))
+                return
+
+        uris = self._visible_uris()
+        if uris:
+            self.play_uris(uris, idx)
 
     def find_index_by_uri(self, uri):
         for i, row in enumerate(self.store):
@@ -5492,9 +5525,11 @@ class PlaylistWindow(Gtk.Window):
         self._play_index_raw(idx)
 
     def play_relative(self, offset):
-        if offset > 0 and self.play_queue and not self.shuffle_enabled:
+        if offset > 0 and self.play_queue:
             next_uri = self.play_queue.pop(0)
             self._refresh_queue_view()
+            if self.shuffle_enabled:
+                self.shuffle_history.append(next_uri)
             idx = self.find_index_by_uri(next_uri)
             if idx >= 0:
                 self._play_index_raw(idx)
@@ -5523,7 +5558,6 @@ class PlaylistWindow(Gtk.Window):
             self.play_uri(uris[0])
             return True
         return False
-
     def on_play_pause(self, btn):
         if not self.current_uri:
             uris = self._visible_uris()
