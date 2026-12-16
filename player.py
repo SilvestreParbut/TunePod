@@ -38,7 +38,7 @@ import ipod
 import ipod_write
 import ipod_sync
 import ipod_copy
-APP_VERSION = "1.1.5"  # <--- ACTUALIZAR CON CADA LANZAMIENTO
+APP_VERSION = "1.1.7"  # <--- ACTUALIZAR CON CADA LANZAMIENTO
 Gst.init(None)
 try:
     Notify.init("TunePod")
@@ -1109,7 +1109,7 @@ class PlaylistWindow(Gtk.Window):
         """Muestra la ventana Acerca de."""
         dialog = Gtk.AboutDialog(transient_for=self, modal=True)
         dialog.set_program_name("TunePod")
-        dialog.set_version("1.1.5") # <-- Puedes cambiar esto con cada release
+        dialog.set_version("1.1.7") # <-- Puedes cambiar esto con cada release
         dialog.set_comments(_("Reproductor de música y gestor de iPod para Linux"))
         dialog.set_license_type(Gtk.License.GPL_3_0)
         dialog.set_website("https://github.com/SilvestreParbut/TunePod")
@@ -1249,10 +1249,11 @@ class PlaylistWindow(Gtk.Window):
                 self.ctx_song_info.set_sensitive(has_song)
                 
                 artist, album = self._get_selected_album_data()
-                if not artist and hasattr(self, "_ctx_artist"):
+                if not artist and not album and hasattr(self, "_ctx_artist"):
                     artist = getattr(self, "_ctx_artist", None)
+                    album = getattr(self, "_ctx_album", None)
                 
-                if artist:
+                if artist or album:
                     self.ctx_album_info.set_visible(True)
                     self.ctx_album_info.set_sensitive(True)
                 else:
@@ -1268,9 +1269,7 @@ class PlaylistWindow(Gtk.Window):
                 return sel.artist_name, ""
         elif stack_child == "albums" and self.albums_inner_stack.get_visible_child_name() == "detail":
             album = self.album_detail_title.get_text()
-            for row in self.store:
-                if row[COL_ALBUM] == album:
-                    return row[COL_ARTIST], album
+            return None, album
         elif stack_child == "songs":
             uri = self._get_single_selected_uri()
             if uri:
@@ -1420,10 +1419,8 @@ class PlaylistWindow(Gtk.Window):
                 it = self.album_tracks_store.get_iter(path)
                 uris.append(self.album_tracks_store.get_value(it, 0))
         elif stack_child == "albums" and self.albums_inner_stack.get_visible_child_name() == "grid":
-            if hasattr(self, "_ctx_artist") and hasattr(self, "_ctx_album"):
-                for row in self.store:
-                    if row[COL_ARTIST] == self._ctx_artist and row[COL_ALBUM] == self._ctx_album:
-                        uris.append(row[COL_URI])
+            if hasattr(self, "_ctx_album_tracks"):
+                uris.extend([r[COL_URI] for r in self._ctx_album_tracks])
         return uris
 
     def _get_single_selected_uri(self):
@@ -2005,6 +2002,7 @@ class PlaylistWindow(Gtk.Window):
                 self.cover_image.set_from_pixbuf(placeholder)
             else:
                 self.cover_image.set_from_icon_name("audio-x-generic", Gtk.IconSize.DIALOG)
+
     def _load_podcast_cover(self, podcast_title):
         """Carga la carátula del podcast. Corre en un hilo secundario."""
         if not podcast_title:
@@ -2365,6 +2363,8 @@ class PlaylistWindow(Gtk.Window):
         self.search_timeout_id = 0
         self.search_query = self.search_entry.get_text().lower().strip()
         self._apply_filters()
+        if self.search_query and self.stack.get_visible_child_name() in ("artists", "albums"):
+            self.stack.set_visible_child_name("songs")
         if self.ipod_data:
             self._refresh_ipod_views() # <--- NUEVO: Refrescar el iPod también
         return False
@@ -3623,9 +3623,8 @@ class PlaylistWindow(Gtk.Window):
 
         apply_album_check = None
         if not is_ipod:
-            current_artist = info["artist"]
             current_album = info["album"]
-            album_uris = [r[COL_URI] for r in self.store if r[COL_ARTIST] == current_artist and r[COL_ALBUM] == current_album]
+            album_uris = [r[COL_URI] for r in self.store if r[COL_ALBUM] == current_album]
             if len(album_uris) > 1:
                 apply_album_check = Gtk.CheckButton(label=_f("Aplicar a todo el álbum «{}» ({} canciones)", current_album, len(album_uris)))
                 area.pack_start(apply_album_check, False, False, 0)
@@ -3665,14 +3664,13 @@ class PlaylistWindow(Gtk.Window):
                 it = self.store.get_iter_first()
                 while it is not None:
                     uri_match = self.store.get_value(it, COL_URI) == track_id_or_uri
-                    artist_match = self.store.get_value(it, COL_ARTIST) == info["artist"]
                     album_match = self.store.get_value(it, COL_ALBUM) == info["album"]
                     
                     if uri_match:
                         self.store.set_value(it, COL_TITLE, new_data["title"])
                         self.store.set_value(it, COL_TRACK_NUM, new_data["track_nr"])
                         self.store.set_value(it, COL_START_TIME, new_data["start_time_ms"])
-                    if uri_match or (apply_to_all and artist_match and album_match):
+                    if uri_match or (apply_to_all and album_match):
                         self.store.set_value(it, COL_ARTIST, new_data["artist"])
                         self.store.set_value(it, COL_ALBUM, new_data["album"])
                         self.store.set_value(it, COL_ALBUMARTIST, new_data["albumartist"])
@@ -3687,7 +3685,7 @@ class PlaylistWindow(Gtk.Window):
                 archivos_a_actualizar = []
                 if apply_to_all:
                     for row in self.store:
-                        if row[COL_ARTIST] == info["artist"] and row[COL_ALBUM] == info["album"]:
+                        if row[COL_ALBUM] == info["album"]:
                             try:
                                 fname_tmp = GLib.filename_from_uri(row[COL_URI])[0]
                                 archivos_a_actualizar.append(fname_tmp)
@@ -3717,19 +3715,23 @@ class PlaylistWindow(Gtk.Window):
 
     def on_show_album_info(self, menu_item):
         artist, album = self._get_selected_album_data()
-        if not artist and hasattr(self, "_ctx_artist"):
+        if not artist and not album and hasattr(self, "_ctx_artist"):
             artist = getattr(self, "_ctx_artist", None)
             album = getattr(self, "_ctx_album", None)
 
-        if not artist:
+        if not artist and not album:
             self.status_label.set_text(_('No se pudo identificar el álbum.'))
             return
 
         album_uris = []
         it = self.store.get_iter_first()
         while it is not None:
-            if self.store.get_value(it, COL_ARTIST) == artist and (not album or self.store.get_value(it, COL_ALBUM) == album):
-                album_uris.append(self.store.get_value(it, COL_URI))
+            if album:
+                if self.store.get_value(it, COL_ALBUM) == album:
+                    album_uris.append(self.store.get_value(it, COL_URI))
+            elif artist:
+                if self.store.get_value(it, COL_ARTIST) == artist:
+                    album_uris.append(self.store.get_value(it, COL_URI))
             it = self.store.iter_next(it)
 
         if not album_uris:
@@ -3740,6 +3742,10 @@ class PlaylistWindow(Gtk.Window):
                 if row[COL_URI] == album_uris[0]:
                     album = row[COL_ALBUM]
                     break
+
+        if not artist:
+            tracks_for_album = [r for r in self.store if r[COL_URI] in album_uris]
+            artist = self._album_display_artist(tracks_for_album)
 
         # Obtener género y año del primer track del álbum
         genre = ""
@@ -4024,14 +4030,13 @@ class PlaylistWindow(Gtk.Window):
         dialog.destroy()
 
     def _get_album_uris(self, artist, album):
-        """Devuelve las URIs de todas las canciones del mismo artista+álbum."""
-        if not artist or not album:
+        """Devuelve las URIs de todas las canciones de ese álbum (por nombre)."""
+        if not album:
             return []
         uris = []
         it = self.store.get_iter_first()
         while it is not None:
-            if (self.store.get_value(it, COL_ARTIST) == artist
-                    and self.store.get_value(it, COL_ALBUM) == album):
+            if self.store.get_value(it, COL_ALBUM) == album:
                 uris.append(self.store.get_value(it, COL_URI))
             it = self.store.iter_next(it)
         return uris
@@ -4676,6 +4681,21 @@ class PlaylistWindow(Gtk.Window):
             })
         library.save(tracks)
 
+    def _album_display_artist(self, tracks):
+        """Calcula qué artista mostrar para un álbum a partir de sus pistas."""
+        albumartists = set(r[COL_ALBUMARTIST] for r in tracks if r[COL_ALBUMARTIST])
+        artists = set(r[COL_ARTIST] for r in tracks if r[COL_ARTIST])
+        all_have_albumartist = all(r[COL_ALBUMARTIST] for r in tracks)
+        if all_have_albumartist and len(albumartists) == 1:
+            return next(iter(albumartists))
+        if len(artists) == 1:
+            return next(iter(artists))
+        if artists:
+            return _("Varios artistas")
+        return _("(Sin artista)")
+
+
+
     def _rebuild_albums_grid(self, query=""):
         for child in self.album_flowbox.get_children():
             self.album_flowbox.remove(child)
@@ -4695,13 +4715,14 @@ class PlaylistWindow(Gtk.Window):
             if q and (q not in title.lower() and q not in artist.lower() and q not in album.lower()):
                 continue
                 
-            key = (artist, album)
+            key = album
             if key not in groups:
                 groups[key] = []
             groups[key].append(row)
 
         # 2. Crear un widget por cada álbum
-        for (artist, album), tracks in sorted(groups.items(), key=lambda x: sort_key_artist(x[0][1])):
+        for album, tracks in sorted(groups.items(), key=lambda x: sort_key_artist(x[0])):
+            artist = self._album_display_artist(tracks)
             box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
             box.set_size_request(150, -1)
             
@@ -4753,6 +4774,7 @@ class PlaylistWindow(Gtk.Window):
         if event.button == 3: # Clic derecho
             self._ctx_artist = artist
             self._ctx_album = album
+            self._ctx_album_tracks = tracks
             self._update_move_menu_sensitivity()
             self.context_menu.popup_at_pointer(event)
             return True
@@ -5324,7 +5346,7 @@ class PlaylistWindow(Gtk.Window):
     def on_row_activated(self, tree, path, column):
         it = self.view_store.get_iter(path)
         self.playback_context = self._visible_uris()
-        self.play_uri(self.view_store.get_value(it, VCOL_URI))
+        self.play_uris(self._visible_uris(), path.get_indices()[0])
 
     def find_index_by_uri(self, uri):
         for i, row in enumerate(self.store):

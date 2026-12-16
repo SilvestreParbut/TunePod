@@ -7,6 +7,7 @@ import os
 import json
 import tempfile
 import subprocess
+import threading
 from pathlib import Path
 import gi
 gi.require_version("Gst", "1.0")
@@ -178,39 +179,62 @@ def copy_tracks(mount, tracks, dry_run=False, progress_callback=None):
     fd, json_path = tempfile.mkstemp(suffix=".json", prefix="ipod_copy_")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(tracks, f, ensure_ascii=False, indent=2)
+            json.dump(tracks, f, ensure_ascii=True, indent=2)
         args = [str(HELPER_BIN)]
         if dry_run:
             args.append("--dry-run")
         args.extend(["--copy", json_path, mount])
-        
-        # Usamos Popen para leer la salida en tiempo real
-        process = subprocess.Popen(
-            args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
-        )
-        
+
+        # Forzar buffering por línea para que veamos el progreso en tiempo real.
+        # stdbuf existe en Linux Mint por defecto; si no, fallback sin él.
+        try:
+            process = subprocess.Popen(
+                ["stdbuf", "-oL", "-eL"] + args,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, bufsize=1, errors="replace",
+            )
+        except FileNotFoundError:
+            process = subprocess.Popen(
+                args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, bufsize=1, errors="replace",
+            )
+
         stdout_lines = []
+        stderr_lines = []
+
+        # Leer stderr en hilo aparte para evitar deadlock cuando el helper
+        # escribe mucho por stderr mientras nosotros leemos stdout.
+        def _read_stderr():
+            try:
+                for line in process.stderr:
+                    stderr_lines.append(line)
+            except Exception:
+                pass
+
+        stderr_thread = threading.Thread(target=_read_stderr, daemon=True)
+        stderr_thread.start()
+
         song_count = 0
         total_songs = len(tracks)
         for line in process.stdout:
             stdout_lines.append(line)
-            if progress_callback and "→" in line:
+            if progress_callback and "->" in line:
                 song_count += 1
-                clean_line = line.strip().replace("→", "").strip()
-                if total_songs > 0:
-                    pct = int(song_count * 100 / total_songs)
-                else:
-                    pct = 0
+                clean_line = line.strip().replace("->", "").strip()
+                pct = int(song_count * 100 / total_songs) if total_songs > 0 else 0
                 progress_callback(
                     f"[{song_count}/{total_songs}] {pct}% {clean_line}")
-                
+
         process.wait()
-        stderr_lines = process.stderr.read()
-        
+        stderr_thread.join(timeout=3)
+
         if process.returncode != 0:
-            return False, "".join(stdout_lines), (
+            err_msg = (
                 f"Helper error (código {process.returncode}):\n"
-                f"stdout: {''.join(stdout_lines)}\nstderr: {stderr_lines}")
+                f"stdout: {''.join(stdout_lines)}\n"
+                f"stderr: {''.join(stderr_lines)}")
+            print(err_msg)  # <-- Esto hará que el error salga en la terminal
+            return False, "".join(stdout_lines), err_msg
         return True, "".join(stdout_lines), None
     finally:
         try:
@@ -222,6 +246,7 @@ def build_track_dict(local_uri, playlist_name=None, extra=None):
     listo para pasar a copy_tracks. Si `extra` se pasa, sus claves
     sobreescriben los metadatos extraídos del archivo (útil para podcasts)."""
     from gi.repository import GLib
+    import base64
     try:
         local_path = GLib.filename_from_uri(local_uri)[0]
     except Exception:
@@ -230,6 +255,8 @@ def build_track_dict(local_uri, playlist_name=None, extra=None):
         return None
     meta = extract_metadata(local_path)
     meta["local_path"] = local_path
+    # Empaquetamos la ruta en Base64 para que no se corrompa al pasar a C
+    meta["local_path_b64"] = base64.b64encode(os.fsencode(local_path)).decode('ascii')
     if playlist_name:
         meta["playlist_name"] = playlist_name
     if extra:
