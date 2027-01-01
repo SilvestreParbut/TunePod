@@ -29,14 +29,9 @@ It has been physically tested for synchronization and firmware restoration on th
 The iPod’s firmware sorts podcasts from newest to oldest and plays only one at a time, which is inconvenient for listening to audio series. To address this, TunePod sorts podcasts in the iPod menu from oldest to newest; it also creates a playlist for each podcast —updated with every synchronization— that arranges episodes from oldest to newest and allows for continuous, sequential playback.
 For iPod models that never included firmware support for podcasts—such as the 1st, 2nd, and 3rd generations—global synchronization does not transfer podcasts, as there is no dedicated podcast section. To address this, Tunepod employs selective synchronization, which transfers podcasts as playlists.
 
-## Run from Python script
+## Installer for Debian and derivates:
 
-TunePod requires Python 3, GTK, GStreamer, and the `libgpod` development libraries. 1.  Clone the repository:
-git clone https://github.com/SilvestreParbut/TunePod.git
-cd TunePod
-
-2.  Run the application:
-python3 player.py
+Just download and install the latest release
 
 ## Installer for Fedora-like systems
 
