@@ -38,7 +38,7 @@ import ipod
 import ipod_write
 import ipod_sync
 import ipod_copy
-APP_VERSION = "1.1.7"  # <--- ACTUALIZAR CON CADA LANZAMIENTO
+APP_VERSION = "1.1.8"  # <--- ACTUALIZAR CON CADA LANZAMIENTO
 Gst.init(None)
 try:
     Notify.init("TunePod")
@@ -370,9 +370,7 @@ class PlaylistWindow(Gtk.Window):
                 self.prefs["watched_dirs"] = self.watched_dirs
                 preferences.save(self.prefs)
 
-        self._setup_watchers()
         self._setup_auto_detect()
-
 
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         outer.set_border_width(8)
@@ -603,7 +601,20 @@ class PlaylistWindow(Gtk.Window):
         back_artist_btn.add(back_artist_box)
         back_artist_btn.set_halign(Gtk.Align.START)
         back_artist_btn.connect("clicked", lambda w: self.artists_stack.set_visible_child_name("list"))
-        artist_detail_box.pack_start(back_artist_btn, False, False, 0)
+        artist_buttons_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        artist_buttons_box.set_halign(Gtk.Align.START)
+        artist_buttons_box.pack_start(back_artist_btn, False, False, 0)
+
+        self.play_all_artist_btn = Gtk.Button()
+        play_all_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        play_all_img = Gtk.Image.new_from_icon_name("media-playback-start-symbolic", Gtk.IconSize.BUTTON)
+        play_all_box.pack_start(play_all_img, False, False, 0)
+        play_all_box.pack_start(Gtk.Label(label=_('Reproducir todo del artista')), False, False, 0)
+        self.play_all_artist_btn.add(play_all_box)
+        self.play_all_artist_btn.connect("clicked", self.on_play_all_artist)
+        artist_buttons_box.pack_start(self.play_all_artist_btn, False, False, 0)
+
+        artist_detail_box.pack_start(artist_buttons_box, False, False, 0)
         
         self.artist_detail_title = Gtk.Label()
         self.artist_detail_title.set_markup(_("<b><span size='x-large'>Artista</span></b>"))
@@ -997,10 +1008,11 @@ class PlaylistWindow(Gtk.Window):
         self.episodes_context_menu.append(self.episodes_menu_download)
         self.episodes_context_menu.show_all()
 
-        self._load_library()
-        self._apply_filters()
         self._rebuild_playlists_listbox()
         self._refresh_queue_view()
+        self.status_label.set_text(_("Cargando biblioteca…"))
+        GLib.idle_add(self._load_library_deferred)
+        GLib.idle_add(self._setup_watchers_deferred)
 
         GLib.timeout_add(300, self.update_position)
         GLib.timeout_add(2000, self._scan_system_music_folder)
@@ -1109,7 +1121,7 @@ class PlaylistWindow(Gtk.Window):
         """Muestra la ventana Acerca de."""
         dialog = Gtk.AboutDialog(transient_for=self, modal=True)
         dialog.set_program_name("TunePod")
-        dialog.set_version("1.1.7") # <-- Puedes cambiar esto con cada release
+        dialog.set_version("1.1.8") # <-- Puedes cambiar esto con cada release
         dialog.set_comments(_("Reproductor de música y gestor de iPod para Linux"))
         dialog.set_license_type(Gtk.License.GPL_3_0)
         dialog.set_website("https://github.com/SilvestreParbut/TunePod")
@@ -2293,9 +2305,9 @@ class PlaylistWindow(Gtk.Window):
 
     def _on_stack_button_clicked(self, name):
         """Handler de los botones superiores (Artistas/Álbumes/Canciones/iPod).
-        El botón 'Álbumes' SIEMPRE muestra la cuadrícula completa con todos
-        los álbumes de la biblioteca, incluso si ya estábamos viendo el
-        detalle de un álbum."""
+        Si hay búsqueda activa, el botón 'Álbumes' filtra la cuadrícula igual
+        que las otras pestañas. Si no hay búsqueda, muestra todos los álbumes
+        y limpia el contexto de navegación."""
         # Guard: si estamos dentro de _sync_stack_buttons, no hacer nada.
         # GTK puede emitir 'clicked' al llamar set_active(True), lo que
         # reentraría aquí y provocaría RecursionError.
@@ -2303,29 +2315,23 @@ class PlaylistWindow(Gtk.Window):
             return
 
         if name == "albums":
-            # Limpiar búsqueda silenciosamente (sin disparar filtro global)
-            self.search_entry.handler_block_by_func(self.on_search_changed)
-            self.search_entry.set_text("")
-            self.search_query = ""
-            self.search_entry.handler_unblock_by_func(self.on_search_changed)
-
-            # Forzar la cuadrícula con TODOS los álbumes
             self.albums_inner_stack.set_visible_child_name("grid")
-            self._rebuild_albums_grid(query="")
-            self.albums_grid_dirty = False
-            self.status_label.set_text(_('Mostrando todos los álbumes'))
-
-            # Resetear el contexto del botón interno "Volver a [artista]"
             self._album_back_context = None
             if hasattr(self, "_album_back_label"):
                 self._album_back_label.set_text(_("Volver a Álbumes"))
 
+            if self.search_query:
+                # Hay búsqueda activa: filtrar como el resto de pestañas
+                self._rebuild_albums_grid(query=self.search_query)
+                self.albums_grid_dirty = False
+            else:
+                # Sin búsqueda: comportamiento original, mostrar todos
+                self._rebuild_albums_grid(query="")
+                self.albums_grid_dirty = False
+                self.status_label.set_text(_('Mostrando todos los álbumes'))
+
         if self.stack.get_visible_child_name() != name:
             self.stack.set_visible_child_name(name)
-        # NO llamamos _sync_stack_buttons aquí: el clic ya activa el botón
-        # visualmente por GTK. La sincronización se hace en
-        # on_stack_view_changed, que es el punto único para cambios
-        # programáticos del stack.
 
     def _sync_stack_buttons(self, active_name):
         """Sincroniza visualmente los botones superiores cuando el stack
@@ -2382,9 +2388,10 @@ class PlaylistWindow(Gtk.Window):
 
     def _apply_search(self):
         self.search_timeout_id = 0
+        old_query = self.search_query
         self.search_query = self.search_entry.get_text().lower().strip()
         self._apply_filters()
-        if self.search_query and self.stack.get_visible_child_name() in ("artists", "albums"):
+        if self.search_query and not old_query and self.stack.get_visible_child_name() in ("artists", "albums"):
             self.stack.set_visible_child_name("songs")
         if self.ipod_data:
             self._refresh_ipod_views() # <--- NUEVO: Refrescar el iPod también
@@ -3336,6 +3343,7 @@ class PlaylistWindow(Gtk.Window):
         artist = getattr(row, "artist_name", None)
         if not artist:
             return
+        self._current_artist_detail = artist
         self.artist_detail_title.set_markup(f"<b><span size='xx-large'>{GLib.markup_escape_text(artist)}</span></b>")
         
         for child in self.artist_albums_flowbox.get_children():
@@ -3379,6 +3387,70 @@ class PlaylistWindow(Gtk.Window):
             
         self.artist_albums_flowbox.show_all()
         self.artists_stack.set_visible_child_name("detail")
+
+    def on_play_all_artist(self, btn):
+        """Reproduce toda la discografía del artista en orden cronológico
+        (por año del álbum, y dentro de cada álbum por número de pista)."""
+        artist = getattr(self, "_current_artist_detail", None)
+        if not artist:
+            self.status_label.set_text(_('No hay artista seleccionado'))
+            return
+
+        # Recolectar todas las canciones del artista
+        artist_tracks = []
+        for row in self.store:
+            if (row[COL_ARTIST] or _("(Sin artista)")) == artist:
+                artist_tracks.append(row)
+
+        if not artist_tracks:
+            self.status_label.set_text(_('Este artista no tiene canciones en la biblioteca'))
+            return
+
+        # Agrupar las canciones por álbum
+        albums = {}
+        for row in artist_tracks:
+            alb = row[COL_ALBUM] or _("(Sin álbum)")
+            if alb not in albums:
+                albums[alb] = []
+            albums[alb].append(row)
+
+        # Año de cada álbum: primera canción que tenga año > 0
+        def album_year(tracks):
+            for t in tracks:
+                try:
+                    y = int(t[COL_YEAR])
+                except Exception:
+                    y = 0
+                if y > 0:
+                    return y
+            return 9999
+
+        # Ordenar álbumes por año, con el nombre como desempate
+        sorted_albums = sorted(
+            albums.items(),
+            key=lambda x: (album_year(x[1]), sort_key_artist(x[0]))
+        )
+
+        # Construir la lista de URIs en orden cronológico:
+        # álbum por año → pista por número → título como último desempate
+        uris_to_play = []
+        for _alb_name, alb_tracks in sorted_albums:
+            sorted_tracks = sorted(
+                alb_tracks,
+                key=lambda r: (
+                    int(r[COL_TRACK_NUM]) if int(r[COL_TRACK_NUM]) > 0 else 9999,
+                    r[COL_TITLE].lower()
+                )
+            )
+            for r in sorted_tracks:
+                uris_to_play.append(r[COL_URI])
+
+        if uris_to_play:
+            self.play_uris(uris_to_play, 0)
+            self.status_label.set_text(
+                _f("Reproduciendo discografía de {} ({} canciones)",
+                   artist, len(uris_to_play)))
+
 
     def _open_album_detail(self, artist, album, tracks):
         """Abre la vista de detalle de un álbum sin reproducir."""
@@ -4701,6 +4773,19 @@ class PlaylistWindow(Gtk.Window):
                 "start_time_ms": int(row[COL_START_TIME]),
             })
         library.save(tracks)
+
+    def _load_library_deferred(self):
+        if self.shutting_down:
+            return False
+        self._load_library()
+        self._apply_filters()
+        return False
+
+    def _setup_watchers_deferred(self):
+        if self.shutting_down:
+            return False
+        self._setup_watchers()
+        return False
 
     def _album_display_artist(self, tracks):
         """Calcula qué artista mostrar para un álbum a partir de sus pistas."""
